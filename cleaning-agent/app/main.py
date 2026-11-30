@@ -28,7 +28,7 @@ def _error_code(error: Exception) -> str:
     if isinstance(error, LLMConfigurationError):
         return "llm_not_configured"
     if isinstance(error, LLMResponseError):
-        return "llm_provider_error"
+        return error.error_code
     return "cleaning_failed"
 
 
@@ -49,7 +49,16 @@ def _claim_run(database, owner: str) -> dict[str, Any] | None:
         return None
     if state.get("cleaning_status") == "failed":
         retry_at = state.get("next_retry_at")
-        if retry_at and retry_at > now:
+        configuration_fixed = (
+            state.get("error_code")
+            in {
+                "llm_not_configured",
+                "llm_authentication_failed",
+                "llm_request_rejected",
+            }
+            and bool(os.getenv("GEMINI_API_KEY", "").strip())
+        )
+        if retry_at and retry_at > now and not configuration_fixed:
             return None
 
     claimable = {
@@ -159,7 +168,10 @@ def run_cleaning_cycle(database) -> None:
             },
             upsert=True,
         )
-        logger.error("Catalog cleaning failed with code %s", code)
+        if isinstance(error, LLMResponseError):
+            logger.error("Catalog cleaning failed with code %s: %s", code, error)
+        else:
+            logger.error("Catalog cleaning failed with code %s", code)
         return
 
     now = datetime.now(timezone.utc)

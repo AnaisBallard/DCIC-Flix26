@@ -370,7 +370,14 @@ async def lifespan(app: FastAPI):
         exchange = await channel.declare_exchange(
             "dcic.events", aio_pika.ExchangeType.TOPIC, durable=True
         )
-        queue = await channel.declare_queue(READY_QUEUE, durable=True)
+        queue = await channel.declare_queue(
+            READY_QUEUE,
+            durable=True,
+            arguments={
+                "x-dead-letter-exchange": "dcic.events.dlx",
+                "x-dead-letter-routing-key": "dead-letter.recommendations.catalog-ready",
+            },
+        )
         await queue.bind(exchange, routing_key=EVENT_TYPE)
         await queue.consume(
             lambda message: _consume_catalog_ready(message, database)

@@ -367,7 +367,7 @@ def run_cleaning(
                     before=None,
                     after=None,
                     reason="The model confidence was below the acceptance threshold.",
-                    method="openai",
+                    method="gemini",
                     evidence={"confidence": result.confidence, "reason": result.reason},
                 )
                 continue
@@ -382,7 +382,7 @@ def run_cleaning(
                 before=None,
                 after=result.rating,
                 reason="Inferred from review sentiment by the configured LLM.",
-                method="openai",
+                method="gemini",
                 evidence={"confidence": result.confidence, "reason": result.reason},
             )
         heartbeat()

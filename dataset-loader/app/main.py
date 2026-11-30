@@ -48,7 +48,7 @@ def ensure_database_access(client: MongoClient, database_name: str) -> None:
             "updateRole", cleaner_role, privileges=cleaner_privileges, roles=[]
         )
     except OperationFailure as error:
-        if error.code != 11:
+        if error.code != 31:
             raise
         database.command(
             "createRole",
@@ -64,7 +64,7 @@ def ensure_database_access(client: MongoClient, database_name: str) -> None:
                 "db": database_name,
                 "collection": "_recommendation_index_state",
             },
-            "actions": ["find", "insert", "update", "remove", "findAndModify"],
+            "actions": ["find", "insert", "update", "remove"],
         },
         {
             "resource": {
@@ -83,7 +83,7 @@ def ensure_database_access(client: MongoClient, database_name: str) -> None:
             roles=inherited_read_role,
         )
     except OperationFailure as error:
-        if error.code != 11:
+        if error.code != 31:
             raise
         database.command(
             "createRole",

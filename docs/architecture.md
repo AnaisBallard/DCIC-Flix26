@@ -26,12 +26,13 @@ flowchart LR
     Cleaning -->|lectura/escritura y auditoría| Mongo
     Cleaning -->|evento catalog.cleaning.completed| Broker
     Broker -->|catalog-ready| Recommendation
-    Cleaning -->|ratings ambiguos, texto redactado| LLM[Proveedor OpenAI]
+    Cleaning -->|ratings ambiguos, texto redactado| LLM[Gemini API]
 ```
 
 Las líneas discontinuas indican una comprobación de salud. El agente de
 limpieza aplica normalizaciones deterministas, registra cada cambio y usa
-OpenAI únicamente para ratings ausentes o inválidos con comentario útil. Tras
+Gemini (`gemini-3.8-flash`) únicamente para ratings ausentes o inválidos con
+comentario útil. La llamada usa la API OpenAI-compatible de Google. Tras
 el evento confirmado de catálogo listo, el recomendador construye un índice
 TF-IDF/coseno versionado y sirve recomendaciones personalizadas y películas
 similares desde sus datos precalculados.
@@ -46,14 +47,14 @@ similares desde sus datos precalculados.
 | `interaction-service` | Valida y publica críticas como eventos confirmados | RabbitMQ; no escribe en MongoDB |
 | `consumer` | Valida mensajes de crítica y los persiste de manera idempotente | MongoDB de lectura/escritura y RabbitMQ |
 | `dataset-loader` | Carga archivos admitidos y reconcilia cuentas e índices | Cuenta administrativa de MongoDB; trabajo de inicialización |
-| `cleaning-agent` | Pipeline de limpieza, auditoría durable, estado y publicación de catálogo listo | Escritura limitada a películas, críticas y colecciones de pipeline/auditoría; OpenAI por entorno |
+| `cleaning-agent` | Pipeline de limpieza, auditoría durable, estado y publicación de catálogo listo | Escritura limitada a películas, críticas y colecciones de pipeline/auditoría; Gemini por entorno |
 | `recommendation-service` | Construye y persiste vecinos TF-IDF/coseno, agrega preferencias del perfil y expone recomendaciones y películas similares | Lectura de películas/críticas; escritura limitada a estado e índice; RabbitMQ |
 | `mongodb` | Almacén persistente del catálogo y las críticas | Solo red `data` |
 | `rabbitmq` | Broker, exchange, colas, bindings y colas de mensajes fallidos | Solo red `messaging` |
 
 Cada servicio HTTP tiene un `Dockerfile` y un `requirements.txt` propios. Las
 dependencias runtime corresponden al código que ejecuta ese servicio; el agente
-usa HTTP para OpenAI y el recomendador usa RabbitMQ para recibir el evento.
+usa HTTP para Gemini y el recomendador usa RabbitMQ para recibir el evento.
 
 ## 3. Redes y límites de confianza
 
@@ -67,7 +68,7 @@ puede resolver cada servicio:
 | `backend` (interna) | `gateway`, servicios HTTP internos | Reenvío HTTP entre servicios |
 | `data` (interna) | `mongodb`, `dataset-loader`, catálogo, recomendaciones, consumer, cleaning-agent | Acceso a MongoDB |
 | `messaging` (interna) | `rabbitmq`, `rabbitmq-init`, interacción, consumer, cleaning-agent, recommendation-service | Acceso a RabbitMQ |
-| `llm_egress` (no interna) | `cleaning-agent` | Salida del agente hacia OpenAI |
+| `llm_egress` (no interna) | `cleaning-agent` | Salida del agente hacia la API de Gemini |
 
 MongoDB no pertenece a `frontend_gateway`, `host_ingress` ni `backend`; RabbitMQ
 tampoco. El frontend comparte con la gateway el segmento de entrada del host,
@@ -175,9 +176,10 @@ como una confirmación de calidad.
 atómica y un lease renovable. Normaliza años, duración, géneros, ratings IMDb,
 fechas y ratings de críticas; descarta marcadores de spam y referencias huérfanas,
 redirige críticas al registro canónico y elimina duplicados exactos/conservadores.
-Las críticas ambiguas se envían a OpenAI en lotes, sin identificadores, correos,
-URLs ni teléfonos; los resultados de baja confianza quedan sin inferir y se
-registran explícitamente.
+Las críticas ambiguas se envían a Gemini (`gemini-3.8-flash`) en lotes mediante
+la API OpenAI-compatible de Google, sin identificadores, correos, URLs ni
+teléfonos; los resultados de baja confianza quedan sin inferir y se registran
+explícitamente.
 
 Cada cambio queda en `_cleaning_audit_details`; el resumen con métricas, conteos
 y huella queda en `_cleaning_audit_runs`. Los documentos de auditoría omiten

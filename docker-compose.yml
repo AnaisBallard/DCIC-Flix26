@@ -89,8 +89,8 @@ services:
       MONGODB_URI: "mongodb://${MONGODB_CLEANER_USER:-flix_cleaner}:${MONGODB_CLEANER_PASSWORD:-cleaner_local_dev}@mongodb:27017/${MONGODB_DATABASE:-peliculas-proyectos}?authSource=${MONGODB_DATABASE:-peliculas-proyectos}"
       MONGODB_DATABASE: ${MONGODB_DATABASE:-peliculas-proyectos}
       CLEANER_VERSION: ${CLEANER_VERSION:-1}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
       RABBITMQ_URL: "amqp://${RABBITMQ_DEFAULT_USER:-flix}:${RABBITMQ_DEFAULT_PASS:-flix_local_dev_only}@rabbitmq:5672/"
     networks:
       - backend

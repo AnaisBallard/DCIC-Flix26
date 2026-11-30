@@ -22,7 +22,7 @@ debe confirmar están en [docs/decisions.md](docs/decisions.md).
 | Publicación de críticas | Validación en la API y publicación persistente en RabbitMQ |
 | Consumer | Validación, escritura idempotente en MongoDB y confirmación del mensaje |
 | Carga del dataset | Importación de los archivos `.json` y `.json.gz` admitidos |
-| Limpieza con LLM | Normalización determinista, revisión de ratings ambiguos con OpenAI y estado durable; requiere `OPENAI_API_KEY` |
+| Limpieza con LLM | Normalización determinista, revisión de ratings ambiguos con Gemini (`gemini-3.8-flash`) y estado durable; requiere `GEMINI_API_KEY` |
 | Recomendación TF-IDF | Índice persistente de vecinos; recomendaciones personalizadas desde las notas del perfil y películas similares |
 | Auditoría de datos | `/audit` muestra estado, métricas e historial antes/después reales |
 | Autenticación | No implementada. El selector usa perfiles locales `usr_0001`–`usr_2000` para identificar críticas durante el desarrollo |
@@ -93,6 +93,26 @@ esperado. El cargador y `rabbitmq-init` son tareas de inicialización y es norma
 que terminen con código cero. El cleaning-agent espera a ambas tareas, pero la
 interfaz no espera a que acabe la limpieza.
 
+`/api/health` comprueba la salud de los procesos, no que la limpieza haya
+terminado. En una primera carga probada del dataset completo, sin
+`GEMINI_API_KEY`, Compose inició los servicios y `/api/health` respondió `ok`,
+pero el pipeline acabó en `failed` con `llm_not_configured`: la navegación del
+catálogo siguió disponible y las críticas y recomendaciones quedaron
+deshabilitadas. Comprueba `/api/status` antes de interpretar el estado funcional
+de la aplicación.
+
+Para comprobar un reinicio conservando los datos, detén y vuelve a iniciar el
+proyecto sin borrar los volúmenes:
+
+```powershell
+docker compose down
+docker compose up --build -d
+```
+
+Si la huella del dataset y `CLEANER_VERSION` no cambiaron, el cargador omite
+los archivos ya importados y conserva el estado durable de limpieza y el índice
+de recomendaciones.
+
 ## Configuración y secretos
 
 Compose lee la configuración local de `.env`; el archivo `.env.example` enumera
@@ -107,10 +127,20 @@ las variables, los valores de desarrollo y su finalidad:
 - `RABBITMQ_DEFAULT_*`: cuenta usada por los servicios productores y
   consumidores. `rabbitmq-init` sincroniza esa cuenta con el volumen persistente
   cuando se cambia la contraseña.
-- `OPENAI_API_KEY` y `OPENAI_MODEL`: usados por el agente solo para inferir
-  ratings ausentes o inválidos con comentarios útiles. Sin clave, la limpieza
+- `GEMINI_API_KEY` y `GEMINI_MODEL`: usados por el agente solo para inferir
+  ratings ausentes o inválidos con comentarios útiles. El modelo por defecto es
+  `gemini-3.8-flash`; crea una clave en
+  [Google AI Studio](https://aistudio.google.com/apikey) y guárdala en `.env`,
+  nunca en el frontend ni en Git. Después de añadirla, ejecuta
+  `docker compose up -d --build --force-recreate cleaning-agent`. Sin clave,
+  la limpieza
   queda explícitamente en `failed` y no publica el evento de catálogo listo si
   encuentra casos que requieren inferencia.
+  Las peticiones se limitan a un máximo de 10 por minuto, con al menos 6
+  segundos entre inicios. Ante HTTP 429, el agente reintenta hasta tres veces
+  con backoff exponencial (6, 12 y 24 segundos).
+  `/api/status` distingue errores de autenticación, modelo no disponible,
+  límite de cuota, petición rechazada, timeout y conectividad.
 - `CLEANER_VERSION`: versión de reglas; al cambiarla, el cargador reimporta el
   origen antes de limpiar de nuevo.
 - `RECOMMENDER_VERSION`: versión del algoritmo/representación; cambiarla
@@ -214,7 +244,8 @@ actuales son:
 
 | Método y ruta | Función |
 | --- | --- |
-| `GET /api/health` | Estado agregado de los servicios consultados |
+| `GET /api/health` | Salud de los procesos consultados; no indica que el catálogo esté listo |
+| `GET /api/status` | Estado durable del catálogo, la limpieza y las recomendaciones |
 | `GET /api/movies?q=&genre=&page=1&page_size=20` | Buscar, filtrar y paginar películas |
 | `GET /api/movies/{movie_id}` | Consultar la ficha de una película |
 | `GET /api/movies/{movie_id}/similar?limit=12` | Consultar películas similares precalculadas |
@@ -286,6 +317,28 @@ docker compose exec frontend node -e "require('dns').lookup('rabbitmq',e=>{if(!e
 Consulta [docs/architecture.md](docs/architecture.md) para entender por qué
 estas pruebas son importantes y cuáles son las redes esperadas.
 
+### Resultados integrados comprobados (2026-11-24)
+
+Las verificaciones de arranque se ejecutaron con proyectos y volúmenes Compose
+aislados; no se borró ni se usó el volumen habitual del proyecto. Para probar
+un pipeline listo sin enviar comentarios a un proveedor LLM, se usó además un fixture
+local de tres películas y dos críticas válidas.
+
+| Escenario | Resultado observado |
+| --- | --- |
+| Arranque limpio con el dataset completo y sin clave LLM | Se importaron 19 842 películas y 61 488 críticas; los procesos HTTP quedaron sanos. La limpieza terminó en `failed / llm_not_configured`, el catálogo siguió navegable y las críticas/recomendaciones quedaron bloqueadas. |
+| Arranque completo con fixture y sin clave LLM | Cargador y `rabbitmq-init` terminaron con código cero; limpieza e índice llegaron a `ready`; las tres capacidades de `/api/status` quedaron habilitadas. |
+| Publicación asíncrona de una crítica | `POST /api/interactions/reviews` devolvió `accepted` (HTTP 202); el evento apareció después en la consulta de críticas del catálogo. La visibilidad tardó 378 ms desde antes de la petición en esta ejecución local. |
+| Reinicio con volúmenes persistentes | Tras `docker compose down` (sin `-v`) y `up --build -d`, el cargador omitió ambos archivos sin cambios; se conservaron las tres películas, las críticas, el estado `ready` y las recomendaciones. |
+| Aislamiento de red | Desde `frontend`, `gateway:8000/health` respondió 200; no se resolvieron `mongodb` ni `rabbitmq`, y el contenedor frontend no compartió redes Docker con ninguno de ellos. |
+| Latencia de recomendaciones | En 20 peticiones secuenciales con el fixture ya indexado: recomendaciones personalizadas p50 20,2 ms / p95 33,2 ms; películas similares p50 20,9 ms / p95 22,9 ms. |
+
+Las latencias son mediciones cliente-a-gateway de una ejecución local sobre un
+fixture mínimo; no son un SLO ni una estimación del rendimiento con el catálogo
+completo. La ejecución con el dataset real no pudo medir recomendaciones: sin
+clave LLM el pipeline no publica el evento de catálogo listo y el recomendador
+permanece en `waiting`.
+
 ## Estructura del repositorio
 
 | Ruta | Responsabilidad |
@@ -295,7 +348,7 @@ estas pruebas son importantes y cuáles son las redes esperadas.
 | `catalog-service/` | Lectura, búsqueda y serialización del catálogo en MongoDB |
 | `interaction-service/` | Validación y publicación de interacciones en RabbitMQ |
 | `consumer/` | Validación de eventos y persistencia idempotente de críticas |
-| `cleaning-agent/` | Esqueleto para limpieza asistida por LLM; lógica todavía pendiente |
+| `cleaning-agent/` | Pipeline de limpieza, auditoría durable, estado listo y publicación del evento de catálogo |
 | `recommendation-service/` | Índice TF-IDF/coseno persistente y API de recomendaciones |
 | `dataset-loader/` | Importación del dataset, cuentas e índices |
 | `dataset/` | Archivos fuente, inicialización de MongoDB y perfilador de solo lectura |

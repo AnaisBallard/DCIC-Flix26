@@ -7,10 +7,32 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app import llm as llm_module
 from app.cleaner import is_spam_comment, normalize_movie, normalize_review
-from app.llm import InferredRating, LLMConfigurationError, infer_ratings, redact_comment
+from app.llm import (
+    InferredRating,
+    LLMConfigurationError,
+    LLMResponseError,
+    infer_ratings,
+    redact_comment,
+)
 from app.main import CLEANER_VERSION, _claim_run
 from app.pipeline import run_cleaning
+
+
+@pytest.fixture(autouse=True)
+def fake_llm_clock(monkeypatch):
+    now = [0.0]
+    sleeps = []
+
+    def advance(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(llm_module, "monotonic", lambda: now[0])
+    monkeypatch.setattr(llm_module, "sleep", advance)
+    monkeypatch.setattr(llm_module, "_last_request_started", None)
+    return sleeps
 
 
 def test_movie_and_review_normalization_handles_profiled_anomalies():
@@ -59,11 +81,18 @@ def test_normalized_integer_fields_are_stored_as_integers():
 
 
 def test_llm_receives_redacted_text_and_rejects_low_confidence(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    seen_payloads = []
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
+    seen_requests = []
 
     def respond(request):
-        seen_payloads.append(json.loads(request.content))
+        seen_requests.append(
+            (
+                str(request.url),
+                request.headers["Authorization"],
+                json.loads(request.content),
+            )
+        )
         return httpx.Response(
             200,
             json={
@@ -105,7 +134,12 @@ def test_llm_receives_redacted_text_and_rejects_low_confidence(monkeypatch):
         InferredRating(5, 0.9, "Positive sentiment"),
         InferredRating(None, 0.2, "Unclear opinion"),
     ]
-    serialized = json.dumps(seen_payloads)
+    assert seen_requests[0][0] == (
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    )
+    assert seen_requests[0][1] == "Bearer test-key"
+    assert seen_requests[0][2]["model"] == "gemini-3.8-flash"
+    serialized = json.dumps(seen_requests)
     assert "ana@example.org" not in serialized
     assert "415-555-0100" not in serialized
     assert "https://example.test/review" not in serialized
@@ -116,10 +150,131 @@ def test_llm_receives_redacted_text_and_rejects_low_confidence(monkeypatch):
 
 
 def test_llm_missing_key_fails_explicitly_without_network(monkeypatch):
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
     with pytest.raises(LLMConfigurationError):
         infer_ratings(["A review with ambiguous sentiment"])
+
+
+def test_llm_http_error_reports_safe_provider_category(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    def respond(_request):
+        return httpx.Response(404, json={"error": {"message": "model not found"}})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(LLMResponseError) as error:
+            infer_ratings(["A review"], client=client)
+
+    assert error.value.error_code == "llm_model_unavailable"
+    assert str(error.value) == "The Gemini API returned HTTP 404"
+
+
+def test_llm_paces_requests_six_seconds_apart(monkeypatch, fake_llm_clock):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    response_body = {
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "results": [
+                                {
+                                    "rating": 4,
+                                    "confidence": 0.9,
+                                    "reason": "Positive",
+                                }
+                            ]
+                        }
+                    )
+                }
+            }
+        ]
+    }
+
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, json=response_body)
+        )
+    ) as client:
+        infer_ratings(["A review"], client=client)
+        infer_ratings(["Another review"], client=client)
+
+    assert fake_llm_clock == [6.0]
+
+
+def test_llm_retries_rate_limits_with_exponential_backoff(
+    monkeypatch, fake_llm_clock
+):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    requests = []
+
+    def respond(_request):
+        requests.append(None)
+        if len(requests) < 3:
+            return httpx.Response(429)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "results": [
+                                        {
+                                            "rating": 4,
+                                            "confidence": 0.9,
+                                            "reason": "Positive",
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        results = infer_ratings(["A review"], client=client)
+
+    assert results == [InferredRating(4, 0.9, "Positive")]
+    assert len(requests) == 3
+    assert fake_llm_clock == [6.0, 12.0]
+
+
+def test_llm_stops_after_three_rate_limit_retries(monkeypatch, fake_llm_clock):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    requests = []
+
+    def respond(_request):
+        requests.append(None)
+        return httpx.Response(429)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(LLMResponseError) as error:
+            infer_ratings(["A review"], client=client)
+
+    assert error.value.error_code == "llm_rate_limited"
+    assert len(requests) == 4
+    assert fake_llm_clock == [6.0, 12.0, 24.0]
+
+
+def test_llm_invalid_api_key_response_reports_authentication_error(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    def respond(_request):
+        return httpx.Response(
+            400,
+            json=[{"error": {"message": "Please pass a valid API key"}}],
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(LLMResponseError) as error:
+            infer_ratings(["A review"], client=client)
+
+    assert error.value.error_code == "llm_authentication_failed"
 
 
 class Cursor:
@@ -350,3 +505,32 @@ def test_pipeline_lease_prevents_parallel_claims_and_recovers_expired_work():
     recovered_claim = _claim_run(database, "worker-two")
     assert recovered_claim["lease_owner"] == "worker-two"
     assert recovered_claim["attempt"] == 2
+
+
+@pytest.mark.parametrize(
+    "error_code",
+    ["llm_not_configured", "llm_authentication_failed", "llm_request_rejected"],
+)
+def test_pipeline_retries_immediately_after_gemini_configuration_is_fixed(
+    monkeypatch, error_code
+):
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    database = PipelineStateDatabase(
+        {
+            "_id": "catalog",
+            "source_fingerprint": "a" * 64,
+            "cleaner_version": CLEANER_VERSION,
+            "cleaning_status": "failed",
+            "error_code": error_code,
+            "next_retry_at": datetime.now(timezone.utc) + timedelta(minutes=10),
+            "attempt": 1,
+        }
+    )
+
+    claim = _claim_run(database, "worker-one")
+
+    assert claim["cleaning_status"] == "running"
+    assert claim["attempt"] == 2
+    assert "next_retry_at" not in database.collection.state

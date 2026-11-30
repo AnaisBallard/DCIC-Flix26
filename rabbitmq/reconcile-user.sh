@@ -5,6 +5,7 @@ set -eu
 : "${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS is required}"
 : "${RABBITMQ_NODENAME:=rabbit@rabbitmq}"
 
+rabbitmqctl -n "$RABBITMQ_NODENAME" await_startup --timeout 60
 users="$(rabbitmqctl -n "$RABBITMQ_NODENAME" list_users --silent)"
 if printf '%s\n' "$users" | awk '{print $1}' | grep -Fqx "$RABBITMQ_DEFAULT_USER"; then
   rabbitmqctl -n "$RABBITMQ_NODENAME" change_password \

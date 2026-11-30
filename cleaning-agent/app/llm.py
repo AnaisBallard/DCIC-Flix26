@@ -1,7 +1,9 @@
 import json
 import os
 import re
+import threading
 from dataclasses import dataclass
+from time import monotonic, sleep
 from typing import Any
 
 import httpx
@@ -11,6 +13,16 @@ PHONE_PATTERN = re.compile(r"(?<!\w)\+?[\d(][\d\s().-]{7,}\d(?!\w)")
 URL_PATTERN = re.compile(r"\bhttps?://\S+", re.IGNORECASE)
 MAX_COMMENT_LENGTH = 3000
 MIN_CONFIDENCE = 0.55
+GEMINI_API_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+)
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+REQUEST_INTERVAL_SECONDS = 6.0
+RATE_LIMIT_MAX_RETRIES = 3
+RATE_LIMIT_BACKOFF_SECONDS = 6.0
+
+_request_lock = threading.Lock()
+_last_request_started: float | None = None
 
 
 @dataclass(frozen=True)
@@ -25,7 +37,9 @@ class LLMConfigurationError(RuntimeError):
 
 
 class LLMResponseError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, error_code: str = "llm_provider_error"):
+        super().__init__(message)
+        self.error_code = error_code
 
 
 def redact_comment(
@@ -37,6 +51,25 @@ def redact_comment(
     return redacted if max_length is None else redacted[:max_length]
 
 
+def _post_rate_limited(
+    client: httpx.Client, api_key: str, payload: dict[str, Any]
+) -> httpx.Response:
+    global _last_request_started
+
+    with _request_lock:
+        now = monotonic()
+        if _last_request_started is not None:
+            wait_seconds = REQUEST_INTERVAL_SECONDS - (now - _last_request_started)
+            if wait_seconds > 0:
+                sleep(wait_seconds)
+        _last_request_started = monotonic()
+        return client.post(
+            GEMINI_API_URL,
+            headers={"Authorization": f"Bearer {api_key}"},
+            json=payload,
+        )
+
+
 def infer_ratings(
     comments: list[str],
     *,
@@ -45,11 +78,13 @@ def infer_ratings(
     if not comments:
         return []
 
-    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise LLMConfigurationError("OPENAI_API_KEY is required for rating inference")
+        raise LLMConfigurationError("GEMINI_API_KEY is required for rating inference")
 
-    model = os.getenv("OPENAI_MODEL", "gpt-4.1-mini").strip()
+    model = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
+    if not model:
+        raise LLMConfigurationError("GEMINI_MODEL cannot be blank")
     payload = {
         "model": model,
         "temperature": 0,
@@ -84,14 +119,60 @@ def infer_ratings(
     own_client = client is None
     http_client = client or httpx.Client(timeout=httpx.Timeout(45.0))
     try:
-        response = http_client.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}"},
-            json=payload,
-        )
-        response.raise_for_status()
-    except httpx.HTTPError as error:
-        raise LLMResponseError("The LLM provider request failed") from error
+        for retry in range(RATE_LIMIT_MAX_RETRIES + 1):
+            try:
+                response = _post_rate_limited(http_client, api_key, payload)
+                response.raise_for_status()
+                break
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code == 429 and retry < RATE_LIMIT_MAX_RETRIES:
+                    sleep(RATE_LIMIT_BACKOFF_SECONDS * (2**retry))
+                    continue
+
+                status_code = error.response.status_code
+                try:
+                    response_error = error.response.json()
+                except ValueError:
+                    response_error = None
+                if isinstance(response_error, list) and response_error:
+                    response_error = response_error[0]
+                provider_message = ""
+                if isinstance(response_error, dict):
+                    provider_error = response_error.get("error", {})
+                    if isinstance(provider_error, dict):
+                        message = provider_error.get("message", "")
+                        if isinstance(message, str):
+                            provider_message = message.lower()
+                if "api key" in provider_message and (
+                    "valid" in provider_message or "pass" in provider_message
+                ):
+                    error_code = "llm_authentication_failed"
+                elif status_code in (401, 403):
+                    error_code = "llm_authentication_failed"
+                elif status_code == 404:
+                    error_code = "llm_model_unavailable"
+                elif status_code == 429:
+                    error_code = "llm_rate_limited"
+                elif 400 <= status_code < 500:
+                    error_code = "llm_request_rejected"
+                else:
+                    error_code = "llm_provider_error"
+                raise LLMResponseError(
+                    f"The Gemini API returned HTTP {status_code}",
+                    error_code=error_code,
+                ) from error
+        else:
+            raise LLMResponseError("The Gemini API retry loop ended unexpectedly")
+    except httpx.TimeoutException as error:
+        raise LLMResponseError(
+            "The Gemini API request timed out",
+            error_code="llm_provider_timeout",
+        ) from error
+    except httpx.RequestError as error:
+        raise LLMResponseError(
+            "The Gemini API request could not connect",
+            error_code="llm_connection_error",
+        ) from error
     finally:
         if own_client:
             http_client.close()

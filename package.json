@@ -1,0 +1,28 @@
+{
+  "name": "dcic-flix26",
+  "version": "1.0.0",
+  "description": "Plataforma universitaria para descubrir películas. El repositorio reúne una\r interfaz React, una gateway HTTP, servicios FastAPI, MongoDB, RabbitMQ y\r contenedores Docker. El catálogo, las fichas y las críticas están conectados;\r el agente de limpieza registra las correcciones y el recomendador precalcula\r películas similares y recomendaciones personalizadas cuando el catálogo está\r listo.",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AnaisBallard/DCIC-Flix26.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/AnaisBallard/DCIC-Flix26/issues"
+  },
+  "homepage": "https://github.com/AnaisBallard/DCIC-Flix26#readme",
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "dotenv": "^18.0.10"
+  }
+}

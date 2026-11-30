@@ -127,12 +127,13 @@ publica en una variable `VITE_*` ni en el bundle.
 **Motivo:** todo valor entregado al navegador puede ser inspeccionado por sus
 usuarios.
 
-**Estado:** `cleaning-agent` usa OpenAI solo para ratings ausentes o inválidos
-cuando hay texto útil. El backend normaliza primero, redacta correos, teléfonos
-y URLs, y no envía identificadores de usuario/película. Valida rating,
-confianza y formato; las inferencias de baja confianza quedan sin aplicar y se
-auditan. No se debe activar en un entorno compartido sin acordar consentimiento,
-revisión humana y límites de coste.
+**Estado:** `cleaning-agent` usa Gemini (`gemini-3.8-flash`) mediante la API
+OpenAI-compatible de Google solo para ratings ausentes o inválidos cuando hay
+texto útil. La clave `GEMINI_API_KEY` permanece en el backend. El backend
+normaliza primero, redacta correos, teléfonos y URLs, y no envía identificadores
+de usuario/película. Valida rating, confianza y formato; las inferencias de baja
+confianza quedan sin aplicar y se auditan. No se debe activar en un entorno
+compartido sin acordar consentimiento, revisión humana y límites de coste.
 
 ### D-08 — Validar mensajes en ambos lados del límite asíncrono
 
