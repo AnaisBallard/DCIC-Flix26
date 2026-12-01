@@ -16,12 +16,12 @@ from .cleaner import (
     normalize_movie,
     normalize_review,
 )
-from .llm import InferredRating, infer_ratings, redact_comment
+from .sentiment import InferredRating, infer_ratings, redact_comment
 
 AUDIT_DETAILS = "_cleaning_audit_details"
 AUDIT_RUNS = "_cleaning_audit_runs"
 BATCH_SIZE = 500
-LLM_BATCH_SIZE = 20
+ALGORITHM_BATCH_SIZE = 500
 
 
 class CleaningError(RuntimeError):
@@ -347,14 +347,14 @@ def run_cleaning(
             field="rating",
             before=None,
             after=None,
-            reason="No usable comment is available to infer the missing rating.",
+            reason="No confident positive or negative sentiment was detected.",
         )
 
-    for start in range(0, len(pending_inference), LLM_BATCH_SIZE):
-        batch = pending_inference[start : start + LLM_BATCH_SIZE]
+    for start in range(0, len(pending_inference), ALGORITHM_BATCH_SIZE):
+        batch = pending_inference[start : start + ALGORITHM_BATCH_SIZE]
         inferred = infer([review["comment"] for review in batch])
         if len(inferred) != len(batch):
-            raise CleaningError("LLM result count did not match the input batch")
+            raise CleaningError("Algorithm result count did not match the input batch")
         for review, result in zip(batch, inferred):
             if result.rating is None:
                 _record_detail(
@@ -367,7 +367,7 @@ def run_cleaning(
                     before=None,
                     after=None,
                     reason="The model confidence was below the acceptance threshold.",
-                    method="gemini",
+                    method="deterministic",
                     evidence={"confidence": result.confidence, "reason": result.reason},
                 )
                 continue
@@ -381,8 +381,8 @@ def run_cleaning(
                 field="rating",
                 before=None,
                 after=result.rating,
-                reason="Inferred from review sentiment by the configured LLM.",
-                method="gemini",
+                reason="Inferred from review sentiment by the deterministic local algorithm.",
+                method="deterministic",
                 evidence={"confidence": result.confidence, "reason": result.reason},
             )
         heartbeat()
@@ -396,7 +396,6 @@ def run_cleaning(
             {"_id": {"$in": [duplicate["_id"] for _, duplicate in duplicate_movies]}}
         )
 
-    metrics = _detail_metrics(database, run_id)
     completed_at = datetime.now(timezone.utc)
     summary = {
         "_id": run_id,
@@ -406,15 +405,81 @@ def run_cleaning(
         "status": "ready",
         "started_at": started_at,
         "completed_at": completed_at,
-        "metrics": metrics,
+        "metrics": {},
         "movies_examined": len(raw_movies),
         "reviews_examined": len(raw_reviews),
-        "llm_inferences": metrics.get("reviews.rating_inferred", 0),
-        "llm_unresolved": metrics.get("reviews.rating_unresolved", 0),
-        "unresolved_ratings": (
-            metrics.get("reviews.rating_unresolved", 0)
-            + metrics.get("reviews.rating_unresolved_no_text", 0)
-        ),
+        "verification": {},
+        "algorithm_inferences": 0,
+        "algorithm_unresolved": 0,
+        "unresolved_ratings": 0,
     }
+
+    # Verify the cleaned data before recording readiness.
+    verification = verify_cleaned_data(
+        normalized_movies,
+        kept_reviews,
+        {duplicate["_id"] for _, duplicate in duplicate_movies},
+    )
+    metrics = _detail_metrics(database, run_id)
+    summary["metrics"] = metrics
+    summary["algorithm_inferences"] = metrics.get("reviews.rating_inferred", 0)
+    summary["algorithm_unresolved"] = metrics.get("reviews.rating_unresolved", 0)
+    summary["unresolved_ratings"] = (
+        metrics.get("reviews.rating_unresolved", 0)
+        + metrics.get("reviews.rating_unresolved_no_text", 0)
+    )
+    summary["verification"] = verification
     database[AUDIT_RUNS].replace_one({"_id": run_id}, summary, upsert=True)
+
     return summary
+
+
+def verify_cleaned_data(
+    movies: list[dict[str, Any]], reviews: list[dict[str, Any]], removed_movie_ids: set[Any]
+) -> dict[str, int]:
+    """Verify invariants after normalization and deduplication."""
+    movie_ids = {str(movie["_id"]) for movie in movies}
+    if removed_movie_ids:
+        overlap = movie_ids & {str(movie_id) for movie_id in removed_movie_ids}
+        if overlap:
+            raise CleaningError("Verification failed: removed movie remains in cleaned catalog")
+
+    fingerprints: set[str] = set()
+    invalid_movies = 0
+    for movie in movies:
+        normalized, _ = normalize_movie(movie)
+        if normalized != movie:
+            invalid_movies += 1
+        title = movie.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise CleaningError("Verification failed: movie has no valid title")
+        fingerprint = _content_key(movie)
+        if fingerprint in fingerprints:
+            raise CleaningError("Verification failed: duplicate movie remains")
+        fingerprints.add(fingerprint)
+
+    invalid_reviews = 0
+    duplicate_pairs: set[tuple[str, str]] = set()
+    for review in reviews:
+        normalized, _ = normalize_review(review)
+        if normalized != review:
+            invalid_reviews += 1
+        if str(review.get("movie_id")) not in movie_ids:
+            raise CleaningError("Verification failed: orphan review remains")
+        if is_spam_comment(review.get("comment")):
+            raise CleaningError("Verification failed: spam review remains")
+        rating = review.get("rating")
+        if rating is not None and (isinstance(rating, bool) or not isinstance(rating, int) or not 1 <= rating <= 5):
+            invalid_reviews += 1
+        user_id = review.get("user_id")
+        if isinstance(user_id, str) and user_id.strip():
+            pair = (str(review["movie_id"]), user_id.strip())
+            if pair in duplicate_pairs:
+                raise CleaningError("Verification failed: duplicate user/movie review remains")
+            duplicate_pairs.add(pair)
+
+    if invalid_movies:
+        raise CleaningError("Verification failed: normalized movie fields remain")
+    if invalid_reviews:
+        raise CleaningError("Verification failed: invalid review fields remain")
+    return {"movies_verified": len(movies), "reviews_verified": len(reviews)}

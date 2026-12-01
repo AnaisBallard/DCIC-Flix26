@@ -88,15 +88,12 @@ services:
       SERVICE_NAME: cleaning-agent
       MONGODB_URI: "mongodb://${MONGODB_CLEANER_USER:-flix_cleaner}:${MONGODB_CLEANER_PASSWORD:-cleaner_local_dev}@mongodb:27017/${MONGODB_DATABASE:-peliculas-proyectos}?authSource=${MONGODB_DATABASE:-peliculas-proyectos}"
       MONGODB_DATABASE: ${MONGODB_DATABASE:-peliculas-proyectos}
-      CLEANER_VERSION: ${CLEANER_VERSION:-1}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
+      CLEANER_VERSION: ${CLEANER_VERSION:-2}
       RABBITMQ_URL: "amqp://${RABBITMQ_DEFAULT_USER:-flix}:${RABBITMQ_DEFAULT_PASS:-flix_local_dev_only}@rabbitmq:5672/"
     networks:
       - backend
       - data
       - messaging
-      - llm_egress
     depends_on:
       dataset-loader:
         condition: service_completed_successfully
@@ -310,4 +307,3 @@ networks:
     internal: true
   messaging:
     internal: true
-  llm_egress:

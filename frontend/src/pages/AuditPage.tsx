@@ -185,12 +185,12 @@ export function AuditPage() {
         </article>
         <article className="audit-info-card audit-info-card--lilac">
           <span className="audit-card-icon"><Sparkles size={19} /></span>
-          <span className="audit-card-label">INTERVENCIONES DEL LLM</span>
-          <strong>{latestRun ? `${latestRun.llm_inferences ?? 0} ratings` : "Sin intervenciones"}</strong>
+          <span className="audit-card-label">ALGORITMO LOCAL</span>
+          <strong>{latestRun ? `${latestRun.algorithm_inferences ?? latestRun.llm_inferences ?? 0} ratings` : "Sin inferencias"}</strong>
           <p>
             {latestRun
-              ? `${latestRun.unresolved_ratings ?? latestRun.llm_unresolved ?? 0} ratings sin resolver (${latestRun.llm_unresolved ?? 0} por confianza baja). No se envían identificadores ni correos al proveedor.`
-              : "Las inferencias ambiguas se registrarán con confianza y explicación, sin datos de identidad."}
+              ? `${latestRun.unresolved_ratings ?? latestRun.algorithm_unresolved ?? latestRun.llm_unresolved ?? 0} ratings sin resolver. Verificación: ${latestRun.verification?.movies_verified ?? 0} películas y ${latestRun.verification?.reviews_verified ?? 0} críticas válidas. Sin llamada externa.`
+              : "La clasificación se realiza localmente con un léxico determinista y sin enviar datos."}
           </p>
           <span className="audit-badge">
             <Sparkles size={13} />
@@ -210,7 +210,7 @@ export function AuditPage() {
           <div className="audit-run" key={run.run_id}>
             <button className="audit-run-toggle" onClick={() => void toggleDetails(run.run_id)}>
               <span><strong>{formatStatus(run.status)}</strong><small>{new Date(run.started_at).toLocaleString()}</small></span>
-              <span>{run.llm_inferences ?? 0} LLM · {Object.values(run.metrics ?? {}).reduce((sum, count) => sum + count, 0)} cambios</span>
+              <span>{run.algorithm_inferences ?? run.llm_inferences ?? 0} algoritmo · {Object.values(run.metrics ?? {}).reduce((sum, count) => sum + count, 0)} cambios</span>
               <ChevronDown size={16} className={selectedRun === run.run_id ? "is-expanded" : ""} />
             </button>
             {selectedRun === run.run_id && (

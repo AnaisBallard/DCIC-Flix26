@@ -87,7 +87,10 @@ export interface AuditRun {
   reviews_examined?: number;
   llm_inferences?: number;
   llm_unresolved?: number;
+  algorithm_inferences?: number;
+  algorithm_unresolved?: number;
   unresolved_ratings?: number;
+  verification?: { movies_verified: number; reviews_verified: number };
 }
 
 export interface AuditDetail {
